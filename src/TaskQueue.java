@@ -1,26 +1,26 @@
-import java.util.Queue;
-import java.util.LinkedList;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 public class TaskQueue {
 
-    private Queue<Task> queue = new LinkedList<>();
+    private BlockingQueue<Task> queue = new LinkedBlockingQueue<>();
 
-    // Add a task to the queue
+    // Add task
     public void addTask(Task task) {
         queue.offer(task);
     }
 
-    // Retrieve and remove the next task
-    public Task getNextTask() {
-        return queue.poll();
+    // Retrieve and remove task
+    public Task getNextTask() throws InterruptedException {
+        return queue.take();
     }
 
-    // Check whether the queue is empty
+    // Check if queue is empty
     public boolean isEmpty() {
         return queue.isEmpty();
     }
 
-    // Get the number of waiting tasks
+    // Get queue size
     public int getQueueSize() {
         return queue.size();
     }
