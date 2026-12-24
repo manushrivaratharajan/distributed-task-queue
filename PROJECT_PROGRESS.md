@@ -2,64 +2,71 @@
 
 ## Distributed Task Queue and Job Processing System
 
-**Last updated:** 21 December 2026  
-**Purpose:** This file is the source of truth for project progress when continuing work in a new conversation.
+**Last updated:** 24 December 2026  
+**Purpose:** Primary source of truth for project progress when continuing work in another conversation.
 
 ---
 
 ## 1. Project Objective
 
-Build an educational, production-inspired Distributed Task Queue and Job Processing System using Java, Spring Boot and MySQL, with RabbitMQ as a later extension.
+Build an educational, production-inspired task queue and job-processing backend using Java, Spring Boot and MySQL, with RabbitMQ as a later extension.
 
-The system is intended to:
+The intended system will accept computational tasks, store task information, queue work, execute tasks asynchronously using workers, support priority scheduling, track task status, and handle failures and retries.
 
-1. Accept computational tasks.
-2. Store task information.
-3. Place submitted tasks into a queue.
-4. Execute tasks asynchronously using workers.
-5. Support priority-based scheduling.
-6. Track task lifecycle and execution status.
-7. Handle task failures and retries.
-8. Eventually support message-broker-based processing with RabbitMQ.
+This is an educational MVP. It is not yet a production-scale or genuinely distributed deployment. The current implementation is a single-process, in-memory Java prototype.
 
-This is an educational MVP. It should not be described as production-scale infrastructure.
-
-## 2. Technology Plan
+## 2. Technology Plan and Current Position
 
 | Area | Planned technology | Current position |
 |---|---|---|
-| Language | Java | In use |
-| Initial queue | Java Collections / `BlockingQueue` | Basic queue and BlockingQueue version developed |
-| Worker execution | Java methods, then threads / `ExecutorService` | Single-worker sequential execution |
+| Language | Java | Used in the core implementation |
+| Queue | `BlockingQueue`, `PriorityBlockingQueue` | Implemented and tested |
+| Worker execution | `Runnable`, `ExecutorService` | Implemented and tested with three worker threads |
+| Scheduling | Priority comparator and sequence numbers | Implemented and tested |
+| Retry coordination | Attempt counter, re-enqueue, `CountDownLatch` | Implemented and tested in the console demonstration |
 | Backend | Spring Boot | Not started |
+| REST APIs | Spring Web | Not started |
 | Database | MySQL | Not started |
 | Persistence | Spring Data JPA / Hibernate | Not started |
 | Message broker | RabbitMQ | Not started |
 | API testing | Postman | Not started |
-| Testing | JUnit, Mockito | Not started |
-| Version control | Git, GitHub | Repository cloned; progress-file push pending |
+| Automated testing | JUnit, Mockito | Not started |
+| Version control | Git, GitHub | Repository is on `main`; latest progress update needs committing/pushing |
 | Containerisation | Docker | Stretch goal; not started |
 
-## 3. Current Architecture and Scope
+## 3. Current Architecture and Data Flow
 
-The eventual architecture is:
+### Current implemented prototype
 
-`Client → REST API → Task Service → Database → Task Queue → Worker(s) → Task Execution → Status Update`
+```text
+Main (task producer / coordinator)
+        |
+        v
+PriorityBlockingQueue<Task>
+        |
+        +------ Worker 1 (ExecutorService thread)
+        +------ Worker 2 (ExecutorService thread)
+        +------ Worker 3 (ExecutorService thread)
+                    |
+                    v
+              Task execution
+                    |
+          Update in-memory task status
+                    |
+          Retry failed task if eligible
+```
 
-The current implementation is deliberately smaller:
+`Main` creates tasks and inserts them into one shared `TaskQueue`. Three `Worker` runnables are submitted to a fixed-size `ExecutorService`. Each worker repeatedly takes a task, executes it, and continues until it receives a Poison Pill.
 
-`Main.java → TaskQueue → Worker → execute computational task`
+### Intended future architecture
 
-At this stage:
-- There is one in-memory queue.
-- There is one Worker object.
-- The worker is invoked sequentially from `Main`.
-- There is no REST API, database, Spring Boot, or RabbitMQ.
-- Multiple worker threads and concurrent execution have **not** been implemented.
+`Client → Spring Boot REST API → Task Service → MySQL → Task Queue / Broker → Workers → Task execution → Status update`
 
-## 4. Implemented Code
+The REST API, database, persistence layer and RabbitMQ are not implemented yet.
 
-The current standalone Java source files are:
+## 4. Implemented Source Files
+
+Current source layout:
 
 ```text
 src/
@@ -71,249 +78,231 @@ src/
 
 ### 4.1 `Task.java`
 
-A `Task` object currently contains:
+The `Task` class represents a unit of work.
 
-| Field | Purpose |
-|---|---|
-| `taskId` (`int`) | Identifies the task in the current demonstration |
-| `taskType` (`String`) | Selects the computation to execute |
-| `input` (`int`) | Input to the computation |
-| `priority` (`int`) | Reserved for future priority scheduling; not currently used by the FIFO queue |
-| `status` (`String`) | Tracks the task's current state |
+Implemented task data and behaviour:
+- Task ID, task type, integer input and priority.
+- `TaskStatus` enum with `PENDING`, `PROCESSING`, `COMPLETED`, `FAILED` and `RETRY_PENDING`.
+- Sequence number used to preserve insertion order among tasks with equal priority.
+- Attempt counter, initially zero.
+- Maximum attempts set to three.
+- A Poison Pill marker, used as a worker-shutdown signal.
+- Priority comparator: higher numeric priority is ordered first; equal-priority tasks are ordered by lower/earlier sequence number. Poison Pills are ordered after normal tasks.
 
-Implemented:
-- Constructor accepting all five fields.
-- Getters for all fields.
-- `setStatus()` to update task status.
-
-Current status values used:
-- `PENDING`: task is waiting in the queue.
-- `PROCESSING`: worker has retrieved the task and started execution.
-- `COMPLETED`: execution succeeded.
-- `FAILED`: execution raised an exception or the task type was unsupported.
-
-These status changes are currently performed in the Worker code. Status is held in memory only.
+The attempt counter is incremented when a worker starts an attempt. Therefore, `maxAttempts = 3` means three total attempts (the initial attempt plus up to two retries), not three retries in addition to the initial attempt.
 
 ### 4.2 `TaskQueue.java`
 
-#### Earlier version
-The first queue used:
+The queue uses a `PriorityBlockingQueue<Task>` with `Task.priorityComparator`.
 
-```java
-Queue<Task> queue = new LinkedList<>();
-```
+Implemented methods:
+- `addTask(Task task)`: assigns a new sequence number to normal tasks and inserts them into the queue. Re-enqueued retries receive a new sequence number.
+- `getNextTask()`: calls `take()`, which blocks while the queue is empty and responds to thread interruption.
+- `isEmpty()` and `getQueueSize()`.
+- `displayQueue()` for displaying queued normal tasks.
 
-Methods:
-- `addTask(Task task)` using `offer()`.
-- `getNextTask()` using `poll()`.
-- `isEmpty()`.
-- `getQueueSize()`.
-
-This was a basic FIFO queue. `poll()` returned `null` when the queue was empty. This version was used for the first working sequential demonstration.
-
-#### Current BlockingQueue version
-
-The queue was then changed to use:
-
-```java
-BlockingQueue<Task> queue = new LinkedBlockingQueue<>();
-```
-
-Current methods:
-- `addTask(Task task)` uses `offer(task)`.
-- `getNextTask()` uses `take()` and declares `throws InterruptedException`.
-- `isEmpty()` uses `isEmpty()`.
-- `getQueueSize()` uses `size()`.
-
-Important behaviour:
-- `offer()` inserts a task.
-- `take()` retrieves and removes a task.
-- If the queue is empty, `take()` waits instead of returning `null`.
-- `LinkedBlockingQueue` supports safe queue operations when multiple threads eventually use it.
-
-**Verification note:** The BlockingQueue version and its corresponding Worker/Main code have been provided in the conversation. The user has not explicitly confirmed running this latest version successfully yet. Do not mark this version as tested until the user confirms it.
+`PriorityBlockingQueue` is thread-safe for its queue operations. Its iterator/display order is not guaranteed to be sorted; the comparator determines which element is returned by retrieval operations such as `take()`.
 
 ### 4.3 `Worker.java`
 
-The worker receives a `TaskQueue` through its constructor:
+`Worker` implements `Runnable` and receives the shared `TaskQueue` and a `CountDownLatch` through its constructor.
 
-```java
-public Worker(TaskQueue taskQueue) {
-    this.taskQueue = taskQueue;
-}
-```
+Its run loop:
+1. Waits for the next task using `taskQueue.getNextTask()`.
+2. If interrupted while waiting, restores the interrupt flag with `Thread.currentThread().interrupt()` and exits the run method.
+3. If it receives a Poison Pill, prints a termination message and exits.
+4. Otherwise, executes the task and returns to the queue for more work.
 
-This means the worker uses the queue object supplied to it. A `static` queue field is not needed to share one queue between worker objects; multiple workers can receive the same queue reference later.
+Task execution:
+- Sets status to `PROCESSING` and increments the attempt counter.
+- Supports `FACTORIAL`, `FIBONACCI`, `PRIME` and `SUM` task types.
+- On success, sets status to `COMPLETED` and decrements the completion latch.
+- On exception, re-enqueues the task with `RETRY_PENDING` while attempts remain.
+- When the maximum number of attempts has been reached, sets status to `FAILED` and decrements the completion latch.
 
-The current intended version:
-1. Retrieves one task from `taskQueue.getNextTask()`.
-2. Handles `InterruptedException` because `BlockingQueue.take()` can throw it.
-3. Changes the task status to `PROCESSING`.
-4. Reads the task input and task type.
-5. Uses a `switch` statement to select the computation.
-6. Marks successful execution `COMPLETED`.
-7. Marks exceptions / unsupported task types `FAILED`.
-
-Supported task types:
-
-| Task type | Behaviour | Example |
-|---|---|---|
-| `FACTORIAL` | Calculates `n!` | `FACTORIAL(5) → 120` |
-| `FIBONACCI` | Prints the first `n` Fibonacci numbers, starting with 0, 1 | `FIBONACCI(6) → 0 1 1 2 3 5` |
-| `PRIME` | Prints prime numbers from 2 through `n` | `PRIME(10) → 2 3 5 7` |
-| `SUM` | Calculates `1 + 2 + ... + n` | `SUM(5) → 15` |
-
-The Worker currently executes **one task per call**. Continuous execution with `while (true)` was discussed but intentionally not adopted yet because the project has not reached the threads/concurrency learning stage.
+**Current retry limitation:** all caught exceptions are retried, including permanent errors such as an unsupported task type. A later reliability improvement should distinguish retryable/transient failures from permanent failures.
 
 ### 4.4 `Main.java`
 
-The demonstration creates four tasks:
+The console demonstration:
+- Creates five tasks (IDs 101–105).
+- Adds them to the shared priority queue.
+- Creates a `CountDownLatch` with an initial count of five, representing the five original tasks reaching final states.
+- Starts three worker runnables using `Executors.newFixedThreadPool(3)`.
+- Waits with `completionLatch.await()` until each original task is either `COMPLETED` or permanently `FAILED`.
+- Adds three Poison Pills, one for each worker.
+- Shuts down the executor and waits for worker termination.
+- Prints final task statuses, attempt counts and remaining queue size.
 
-```java
-Task t1 = new Task(101, "FACTORIAL", 5, 3, "PENDING");
-Task t2 = new Task(102, "FIBONACCI", 6, 2, "PENDING");
-Task t3 = new Task(103, "PRIME", 10, 1, "PENDING");
-Task t4 = new Task(104, "SUM", 5, 2, "PENDING");
-```
+The latch is appropriate for this fixed-size demonstration. If tasks can be submitted dynamically after processing begins, this fixed initial count is not sufficient; completion coordination will need a different design.
 
-It:
-- Creates one `TaskQueue`.
-- Adds all four tasks to the queue.
-- Creates one Worker using that queue.
-- Calls `executeTask()` four times.
-- Prints the final status of each task and the remaining queue size.
+## 5. Concepts Covered
 
-For the current `BlockingQueue` implementation, all four tasks are added before the worker is called. Therefore, `take()` can retrieve each task immediately; it does not need to wait in this demonstration.
+### Queue and producer-consumer fundamentals
+- Task queues separate task submission from task execution.
+- Producer-consumer architecture.
+- FIFO queues and priority queues.
+- `BlockingQueue`, `LinkedBlockingQueue`, `PriorityBlockingQueue`, `offer()` and `take()`.
+- `take()` blocks on an empty queue and can throw `InterruptedException`.
 
-## 5. Concepts Covered So Far
+### Threads and concurrency
+- Process versus thread.
+- Threads share process resources while maintaining their own execution stacks/state.
+- Concurrency versus parallelism.
+- `Runnable` and `ExecutorService`.
+- Fixed thread pools and multiple workers sharing one queue.
+- Thread-safe queue operations.
+- Interruption and restoring the interrupted status.
+- Poison Pill shutdown.
+- `shutdown()` versus `shutdownNow()`.
+- `CountDownLatch`, `countDown()` and `await()`.
+- Concurrent console output can interleave; print order is not a reliable representation of exact task retrieval or completion order.
 
-The following concepts have been discussed:
-
-- What problem a task queue solves.
-- Synchronous versus asynchronous processing (introductory level).
-- Producer-consumer architecture (introductory level).
-- A task as a unit of work.
-- FIFO queue behaviour.
-- `Queue`, `LinkedList`, `offer()`, `poll()`, `peek()`, `size()` and `isEmpty()`.
-- Why a worker receives a shared queue through constructor injection.
-- Task types and dispatching with `switch`.
-- Task lifecycle: `PENDING → PROCESSING → COMPLETED/FAILED`.
-- Why a basic `LinkedList` queue is not appropriate for concurrent access.
-- `BlockingQueue` and `LinkedBlockingQueue`.
-- Difference between `poll()` and `take()`.
-- Why `take()` can throw `InterruptedException`.
-- The purpose of catching `InterruptedException`.
-- The purpose of `Thread.currentThread().interrupt()` was introduced briefly, but thread fundamentals have not yet been taught.
+### Scheduling and reliability
+- Priority ordering using a comparator.
+- Sequence numbers to break equal-priority ties.
+- Non-preemptive scheduling: a higher-priority task arriving later does not interrupt a task already executing.
+- Task lifecycle and retry state transitions.
+- Maximum attempts and terminal failure.
+- Why retries do not guarantee success.
 
 ## 6. Implementation and Testing Status
 
-| Feature | Status | Notes |
+| Feature | Status | Evidence / notes |
 |---|---|---|
-| `Task` class | Implemented | Fields, constructor, getters and status setter |
-| Basic FIFO queue using `LinkedList` | Implemented and used | Used in the first successful run |
-| Single worker | Implemented and tested | Executes one task per method call |
-| Factorial | Implemented and tested | Example input 5 produced 120 |
-| Fibonacci | Code provided | Latest four-operation version not separately confirmed as run |
-| Prime generation | Code provided | Latest four-operation version not separately confirmed as run |
-| Sum | Code provided | Latest four-operation version not separately confirmed as run |
-| Task status updates | Implemented and tested in initial run | All three initial factorial tasks reached `COMPLETED` |
-| Four-task Main demonstration | Code provided | Expected outputs and statuses specified |
-| BlockingQueue integration | Code provided | Latest version's successful execution is not yet confirmed |
-| `InterruptedException` handling | Code provided and explained | Thread concepts intentionally deferred |
-| Continuous worker loop | Discussed only | Not part of current implementation |
-| Multiple workers / threads | Not started | Must study process and thread fundamentals first |
-| Priority scheduling | Not started | `priority` field exists but is not used for ordering |
-| Failure retries | Not started | Only basic `FAILED` status exists |
-| Spring Boot / REST APIs | Not started | Later phase |
-| MySQL persistence | Not started | Later phase |
-| RabbitMQ | Not started | Stretch / later phase |
-| Automated tests | Not started | JUnit / Mockito later |
+| `Task` class | Implemented and tested | Task data, status enum, priority, sequence, attempts and Poison Pill marker |
+| Basic FIFO queue | Implemented earlier | Initial `LinkedList` demonstration |
+| Blocking queue | Implemented and tested | `take()`-based blocking retrieval |
+| Computational task types | Implemented and tested | Factorial, Fibonacci, prime generation and sum |
+| Continuous worker loop | Implemented and tested | Workers repeatedly retrieve tasks until Poison Pill |
+| Multiple worker threads | Implemented and tested | Three workers submitted to a fixed thread pool of size three |
+| Concurrent execution | Implemented and tested | Console output showed overlapping worker activity |
+| Priority scheduling | Implemented and tested | `PriorityBlockingQueue` with descending priority comparator |
+| Equal-priority ordering | Implemented | Sequence number breaks ties; retry gets a new sequence number |
+| Task lifecycle | Implemented and tested | Tasks reached `COMPLETED` or `FAILED`; retries use `RETRY_PENDING` |
+| Failure handling | Implemented and tested | Unsupported task type did not terminate the worker |
+| Automatic retries | Implemented and tested | Failed task was re-enqueued until max attempts |
+| Maximum attempt limit | Implemented and tested | Invalid task 105 reached `FAILED` after three attempts |
+| Poison Pill shutdown | Implemented and tested | Three workers terminated; queue ended empty |
+| Interruption handling | Implemented in code and explained | Worker restores interrupt status and exits when interrupted during `take()` |
+| Spring Boot / REST APIs | Not started | Phase 3 |
+| MySQL persistence / JPA | Not started | Phase 4 |
+| Persistent execution history | Not started | Not available; task data is in memory only |
+| Retry classification / backoff | Not started | Current implementation retries all caught exceptions immediately |
+| RabbitMQ | Not started | Later extension |
+| JUnit / Mockito tests | Not started | Current verification is a manual console run |
+| Docker | Not started | Optional stretch goal |
 
-### First successful test
+### Latest successful manual run — 24 December 2026
 
-The initial FIFO + single-worker factorial demonstration was run using:
+The user ran:
 
 ```powershell
-cd src
 javac *.java
 java Main
 ```
 
-Observed output included:
-- Task 101: factorial of 5 → 120.
-- Task 102: factorial of 6 → 720.
-- Task 103: factorial of 4 → 24.
-- All three tasks ended with `COMPLETED`.
+from the `src` directory. Compilation succeeded and the program completed.
 
-This test occurred before the BlockingQueue upgrade and before adding the other task types.
+Observed final results:
 
-## 7. Known Limitations and Items to Revisit
+```text
+101: COMPLETED | Attempts: 1
+102: COMPLETED | Attempts: 1
+103: COMPLETED | Attempts: 1
+104: COMPLETED | Attempts: 1
+105: FAILED | Attempts: 3
 
-1. **Priority is not implemented.** The current `LinkedBlockingQueue` preserves FIFO order; the `priority` field does not affect scheduling.
-2. **In-memory only.** Tasks disappear when the program exits.
-3. **Results are printed, not stored.** The `Task` class does not yet have a result field.
-4. **Integer overflow.** Factorial and Fibonacci calculations use `int`; large inputs can overflow.
-5. **Input validation is basic.** Negative and excessively large inputs have not been fully handled.
-6. **Basic failure handling only.** No retry policy, retry count, or execution history exists.
-7. **Blocking behaviour.** `take()` waits if the queue is empty. The current Main demonstration adds all tasks before processing.
-8. **No concurrent worker execution yet.** Do not introduce multiple threads until process/thread/concurrency concepts have been taught.
-9. **No graceful worker lifecycle yet.** Worker shutdown and interruption will be revisited when the relevant thread concepts are covered.
+Remaining tasks: 0
+```
 
-## 8. Next Learning and Development Steps
+The tasks were:
+- 101: `FACTORIAL(5)` → 120, completed in one attempt.
+- 102: `FIBONACCI(6)` → first six values printed, completed in one attempt.
+- 103: `PRIME(10)` → 2, 3, 5, 7, completed in one attempt.
+- 104: `SUM(5)` → 15, completed in one attempt.
+- 105: `INVALID` → unsupported task type; retried and permanently failed after three attempts.
 
-Continue in this order, without skipping fundamentals:
+All three workers printed their termination message and the remaining queue size was zero.
 
-1. Confirm that the current BlockingQueue version compiles and runs.
-2. Understand the current single-worker, one-task-per-call implementation.
-3. Study process fundamentals.
-4. Study threads and the difference between processes and threads.
-5. Study concurrency versus parallelism.
-6. Learn how Java creates and runs threads.
-7. Then implement multiple workers sharing one queue.
-8. Study race conditions and synchronization before introducing unsafe shared state.
-9. Implement priority scheduling and understand the appropriate queue/comparator behaviour.
-10. Continue with task lifecycle improvements, failures and retries.
-11. Move to Spring Boot, REST APIs and MySQL only after the core Java queue/worker concepts are understood.
-12. Introduce RabbitMQ later, after understanding the in-memory producer-consumer design.
+**Testing scope:** This is a successful manual console demonstration, not yet an automated unit/integration or stress test. The output also showed interleaved console lines because workers execute concurrently.
+
+## 7. Known Limitations and Engineering Notes
+
+1. **Not yet distributed:** All workers and the queue run inside one Java process on one machine.
+2. **In-memory only:** Tasks and attempt counts are lost when the application exits or crashes.
+3. **No database durability:** No MySQL persistence, transaction handling or recovery after restart.
+4. **No REST API:** Tasks are currently created in `Main`, not submitted by external clients.
+5. **Retry policy is basic:** Every caught exception is retried immediately, even when the error is permanent. No backoff or retry classification exists.
+6. **Fixed completion latch:** `CountDownLatch(5)` matches the five tasks in the demo. It does not support arbitrary dynamic task submission without redesign.
+7. **Integer overflow:** Factorial and Fibonacci use `int`, so sufficiently large values overflow.
+8. **No result persistence:** Results are printed rather than stored as task data.
+9. **Priority scheduling is non-preemptive:** A running task is not interrupted when a higher-priority task arrives.
+10. **Priority queue display:** Iterating over `PriorityBlockingQueue` does not promise sorted display order; retrieval order is comparator-based.
+11. **Manual testing only:** No JUnit/Mockito test suite or concurrent stress testing has been added yet.
+
+## 8. Current Milestone and Next Steps
+
+**Current milestone:** Phase 2 — Core Java queue and worker implementation is substantially complete and has passed the latest manual console demonstration.
+
+Next steps:
+1. Commit and push this updated progress document and any pending source changes to the GitHub repository.
+2. Review the final Java implementation and document any remaining design issues.
+3. Begin Phase 3: Spring Boot fundamentals.
+4. Learn the purpose of Spring Boot, IoC and dependency injection before implementing controllers and services.
+5. Build REST endpoints for task submission and task status retrieval.
+6. Integrate the existing task-processing logic with the Spring Boot application without prematurely introducing RabbitMQ.
+7. Proceed to MySQL/JPA persistence in Phase 4.
+
+Do not mark Spring Boot, REST APIs, MySQL, RabbitMQ or automated testing as implemented until they are actually built and verified.
 
 ## 9. GitHub Repository
 
-Repository previously cloned:
-
-`https://github.com/manushrivaratharajan/distributed-task-queue`
-
-The local repository path previously used on the user's Windows machine:
+Repository: `https://github.com/manushrivaratharajan/distributed-task-queue`  
+Branch: `main`  
+Remote: `origin` (HTTPS)  
+Local Windows repository path previously used:
 
 ```text
 C:\Users\manus\OneDrive\Desktop\Distributed task queue\distributed-task-queue
 ```
 
-The source files are under `src/`.
+The updated progress file belongs at the repository root, alongside `README.md`.
 
-**Git status:** The user has not confirmed that the latest code or this progress document has been committed and pushed. After placing this file at the repository root, review the changes and push them.
+Suggested commit message:
 
-Suggested commands from the repository root:
+```text
+docs: update progress through core Java retries
+```
+
+From the repository root, inspect and commit the changes:
 
 ```powershell
 git status
 git add PROJECT_PROGRESS.md src/
-git commit -m "docs: update project progress through BlockingQueue"
+git status
+git commit -m "docs: update progress through core Java retries"
 git push origin main
 ```
 
-If the source files have not changed since the last commit, Git will only commit the progress document. Check `git status` before committing.
+Review the second `git status` output before committing. If it lists unexpected files, do not include them. If `src/` has no changes, Git will stage only the progress document. After pushing, verify with:
 
----
+```powershell
+git status
+git log -1 --oneline
+```
+
+The latest commit should appear and the working tree should be clean (unless there are intentionally uncommitted files).
 
 ## 10. Instructions for Continuing in a New Chat
 
-Use this file as the primary progress reference.
-
-- First read `PROJECT_PROGRESS.md`.
-- Do not assume a feature is implemented or tested unless its status above says so or the user confirms it.
-- Continue from the next pending learning step.
-- Teach one concept at a time, with fundamentals and examples before code.
-- Do not jump into threads, continuous worker loops, Spring Boot, MySQL or RabbitMQ prematurely.
-- The user prefers detailed, patient explanations but also wants steady progress.
+- Read this file first and treat it as the current progress reference.
+- Distinguish clearly between discussed, implemented, and tested features.
+- The Core Java console implementation has been manually compiled and run successfully as described above.
+- Spring Boot, REST APIs, MySQL, JPA, RabbitMQ and automated tests are still pending.
+- Continue with Spring Boot fundamentals, one concept at a time, before writing the backend code.
+- The user prefers efficient progress, but explain unfamiliar concepts and important design decisions clearly.
 - Ask one useful understanding question at a time; do not turn every small step into a long quiz.
-- Let the user attempt core logic where appropriate, but provide complete code when explicitly requested.
+- Provide complete code when explicitly requested, and explain important changes.
+
+**Primary objective:** Help the student independently understand, design, implement, debug and explain the system—not merely assemble code.

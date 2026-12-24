@@ -1,26 +1,55 @@
-public class Worker {
+import java.util.concurrent.CountDownLatch;
+
+public class Worker implements Runnable {
 
     private TaskQueue taskQueue;
+    private CountDownLatch completionLatch;
 
-    public Worker(TaskQueue taskQueue) {
+    public Worker(TaskQueue taskQueue, CountDownLatch completionLatch) {
+
         this.taskQueue = taskQueue;
+        this.completionLatch = completionLatch;
     }
 
-    public void executeTask() {
+    @Override
+    public void run() {
 
-        Task task;
+        while (true) {
 
-        try {
-            task = taskQueue.getNextTask();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
+            Task task;
+
+            try {
+                task = taskQueue.getNextTask();
+
+            } catch (InterruptedException e) {
+
+                Thread.currentThread().interrupt();
+                return;
+            }
+
+            // Check Poison Pill
+            if (task.isPoisonPill()) {
+
+                System.out.println("Worker terminating...");
+                break;
+            }
+
+            executeTask(task);
         }
+    }
 
-        task.setStatus("PROCESSING");
+    public void executeTask(Task task) {
 
-        System.out.println("\nExecuting Task: " + task.getTaskId());
-        System.out.println("Task Type: " + task.getTaskType());
+        task.setStatus(Task.TaskStatus.PROCESSING);
+        task.incrementAttemptCount();
+
+        System.out.println(
+                "\nExecuting Task: " + task.getTaskId()
+        );
+
+        System.out.println(
+                "Task Type: " + task.getTaskType()
+        );
 
         try {
 
@@ -29,6 +58,12 @@ public class Worker {
             switch (task.getTaskType()) {
 
                 case "FACTORIAL":
+
+                    if (n < 0) {
+                        throw new IllegalArgumentException(
+                                "Factorial cannot be negative."
+                        );
+                    }
 
                     int fact = 1;
 
@@ -41,11 +76,18 @@ public class Worker {
 
                 case "FIBONACCI":
 
+                    if (n < 0) {
+                        throw new IllegalArgumentException(
+                                "Fibonacci input cannot be negative."
+                        );
+                    }
+
                     int a = 0, b = 1;
 
                     System.out.print("Result: ");
 
                     for (int i = 0; i < n; i++) {
+
                         System.out.print(a + " ");
 
                         int next = a + b;
@@ -58,6 +100,12 @@ public class Worker {
 
                 case "PRIME":
 
+                    if (n < 0) {
+                        throw new IllegalArgumentException(
+                                "Input cannot be negative."
+                        );
+                    }
+
                     System.out.print("Result: ");
 
                     for (int i = 2; i <= n; i++) {
@@ -65,6 +113,7 @@ public class Worker {
                         boolean isPrime = true;
 
                         for (int j = 2; j * j <= i; j++) {
+
                             if (i % j == 0) {
                                 isPrime = false;
                                 break;
@@ -81,6 +130,12 @@ public class Worker {
 
                 case "SUM":
 
+                    if (n < 0) {
+                        throw new IllegalArgumentException(
+                                "Input cannot be negative."
+                        );
+                    }
+
                     int sum = 0;
 
                     for (int i = 1; i <= n; i++) {
@@ -93,17 +148,45 @@ public class Worker {
                 default:
 
                     throw new IllegalArgumentException(
-                        "Unsupported task type: " + task.getTaskType()
+                            "Unsupported task type: "
+                                    + task.getTaskType()
                     );
             }
 
-            task.setStatus("COMPLETED");
+            // Successful execution
+            task.setStatus(Task.TaskStatus.COMPLETED);
+
+            completionLatch.countDown();
 
         } catch (Exception e) {
 
-            task.setStatus("FAILED");
+            System.out.println(
+                    "Task failed: " + e.getMessage()
+            );
 
-            System.out.println("Task failed: " + e.getMessage());
+            if (task.getAttemptCount() < task.getMaxAttempts()) {
+
+                task.setStatus(Task.TaskStatus.RETRY_PENDING);
+
+                System.out.println(
+                        "Retrying task. Attempt: "
+                                + task.getAttemptCount()
+                );
+
+                taskQueue.addTask(task);
+
+            } else {
+
+                task.setStatus(Task.TaskStatus.FAILED);
+
+                System.out.println(
+                        "Task permanently failed after "
+                                + task.getAttemptCount()
+                                + " attempts."
+                );
+
+                completionLatch.countDown();
+            }
         }
     }
 }
